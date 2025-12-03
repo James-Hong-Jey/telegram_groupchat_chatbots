@@ -1,0 +1,11 @@
+.env
+data_export/
+.venv/
+*.pkl
+*.json
+*.csv
+*.txt
+unsloth*/
+lora_model*/
+archive/
+persona_envs/
