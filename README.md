@@ -51,3 +51,4 @@ as my hardware was just a RTX4070 Super with 12GB of VRAM and 16GB of DRAM
 [X] Let the bots communicate with each other (MasterBot architecture)
 [ ] Add sticker support (i.e. emoji support)
 [ ] Smarter responses
+[ ] Logging
