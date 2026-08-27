@@ -1,6 +1,6 @@
 import os
 from dotenv import load_dotenv, dotenv_values
-from TelegramBot import MasterBot, BaseBot # Assuming BaseBot is imported/available
+from TelegramBot import MasterBot, BaseBot, SharedModelManager
 
 # --- 1. Load Global/Shared Configuration ---
 load_dotenv('persona_envs/.env_global')
@@ -17,10 +17,10 @@ DEFAULT_LLM_PARAMS = {
 # List of all personality files you want to load
 PERSONALITY_FILES = [
     # First bot is MasterBot
-    'persona_envs/.env_name1', 
-    'persona_envs/.env_name2', 
-    # Typically it works with like maximum 4? On a 4070 Ti w 16GB RAM
-    # RAM I think is the bottleneck here though
+    # 'persona_envs/.env_name1',
+    # 'persona_envs/.env_name2',
+
+
 ]
 
 # Load configurations into a list of dictionaries
@@ -41,6 +41,15 @@ for file_path in PERSONALITY_FILES:
 
 # --- 3. Instantiate Bots ---
 
+# Load the shared Qwen base once, then attach every persona's LoRA adapter.
+adapter_paths = {
+    config["BOT_NAME"]: config["MODEL_NAME"]
+    for config in bot_configs
+}
+if len(adapter_paths) != len(bot_configs):
+    raise ValueError("Every bot must have a unique BOT_NAME")
+model_manager = SharedModelManager(adapter_paths)
+
 # The first bot in the list will be the MasterBot, which will control the polling.
 master_config = bot_configs[0]
 
@@ -57,11 +66,11 @@ for config in child_bot_configs:
         NAME=config["BOT_NAME"],
         MODEL_NAME=config["MODEL_NAME"], 
         PERSONALITY=config["BOT_PERSONALITY"],
-        # BaseBot must be updated to accept these arguments
+        MODEL_MANAGER=model_manager,
     ))
 
 # Instantiate the MasterBot
-print(f"Initialising MasterBot for", config["BOT_NAME"], "\n")
+print(f"Initialising MasterBot for", master_config["BOT_NAME"], "\n")
 master = MasterBot(
     TOKEN=master_config["TOKEN"],
     BOT_USERNAME=master_config["BOT_USERNAME"],
@@ -69,7 +78,8 @@ master = MasterBot(
     NAME=master_config["BOT_NAME"],
     PERSONALITY=master_config["BOT_PERSONALITY"],
     BOTS=child_bots, # Pass the list of other bots
-    LOG_FILE_PATH=master_config["LOG_FILE_PATH"]
+    LOG_FILE_PATH=master_config["LOG_FILE_PATH"],
+    MODEL_MANAGER=model_manager,
 )
 
 master.run()

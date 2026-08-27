@@ -1,6 +1,19 @@
 import random
 import os
-from telegram import Update, Message, User, Bot
+import asyncio
+import json
+import re
+import threading
+from pathlib import Path
+
+# Triton compiles CUDA helper modules on first generation. Visual Studio updates
+# leave a versioned MSVC path behind, so discover the newest 64-bit compiler.
+_msvc_root = Path(r"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC")
+_msvc_compilers = sorted(_msvc_root.glob(r"*\bin\Hostx64\x64\cl.exe"), reverse=True)
+if _msvc_compilers:
+    os.environ["CC"] = str(_msvc_compilers[0])
+
+from telegram import Update, Message, User, Bot, BotCommand
 from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
 from datetime import datetime, timedelta
 from unsloth import FastLanguageModel
@@ -15,11 +28,78 @@ LOGGING_ENABLE = True
 IGNORE_GROUPS = False
 # LOG_FILE_PATH = os.getenv("LOG_FILE_PATH", f"./chat_logs/chat_log_{current_date}.txt")
 
+
+class SharedModelManager:
+    """Load one base model and switch between multiple compatible LoRA adapters."""
+
+    def __init__(self, adapters, max_seq_length=2048):
+        if not adapters:
+            raise ValueError("At least one adapter is required")
+
+        self._lock = threading.RLock()
+        self.adapter_names = {}
+        self._validate_adapters(adapters)
+
+        first_name, first_path = next(iter(adapters.items()))
+        print(f"Loading shared base model through adapter: {first_path}")
+        self.model, self.tokenizer = FastLanguageModel.from_pretrained(
+            model_name=first_path,
+            max_seq_length=max_seq_length,
+            load_in_4bit=True,
+        )
+        self.adapter_names[first_name] = "default"
+
+        for persona_name, adapter_path in list(adapters.items())[1:]:
+            adapter_name = self._adapter_name(persona_name)
+            if adapter_name in self.adapter_names.values():
+                raise ValueError(f"Duplicate normalized adapter name: {adapter_name}")
+            print(f"Loading adapter '{adapter_name}': {adapter_path}")
+            self.model.load_adapter(adapter_path, adapter_name=adapter_name)
+            self.adapter_names[persona_name] = adapter_name
+
+        FastLanguageModel.for_inference(self.model)
+        self.model.eval()
+
+    @staticmethod
+    def _adapter_name(persona_name):
+        name = re.sub(r"[^a-z0-9]+", "_", persona_name.lower()).strip("_")
+        return name or "persona"
+
+    @staticmethod
+    def _validate_adapters(adapters):
+        expected_base = None
+        expected_targets = None
+        for persona_name, adapter_path in adapters.items():
+            config_path = Path(adapter_path) / "adapter_config.json"
+            if not config_path.is_file():
+                raise FileNotFoundError(f"Missing adapter config for {persona_name}: {config_path}")
+
+            with config_path.open("r", encoding="utf-8") as config_file:
+                config = json.load(config_file)
+
+            base = config.get("base_model_name_or_path")
+            targets = frozenset(config.get("target_modules", []))
+            if expected_base is None:
+                expected_base = base
+                expected_targets = targets
+            elif base != expected_base or targets != expected_targets:
+                raise ValueError(
+                    f"Adapter '{persona_name}' is incompatible with the shared model. "
+                    f"Expected base={expected_base!r} and matching target modules."
+                )
+
+    def generate(self, persona_name, **generation_args):
+        """Activate a persona and generate while preventing concurrent switches."""
+        with self._lock:
+            adapter_name = self.adapter_names[persona_name]
+            self.model.set_adapter(adapter_name)
+            return self.model.generate(**generation_args)
+
 class BaseBot: # Deaf - cannot hear telegram messages but can send
-    def __init__(self, TOKEN, BOT_USERNAME, MODEL_NAME, NAME, PERSONALITY):
+    def __init__(self, TOKEN, BOT_USERNAME, MODEL_NAME, NAME, PERSONALITY, MODEL_MANAGER=None):
         # Env Variables
         self.TOKEN = TOKEN
-        self.BOT_USERNAME = BOT_USERNAME
+        self.BOT_USERNAME = BOT_USERNAME.lstrip('@')
         self.user = User(
             id=0,
             first_name=NAME.split()[0],
@@ -27,22 +107,31 @@ class BaseBot: # Deaf - cannot hear telegram messages but can send
             is_bot=True,
         )
         self.personality = PERSONALITY
+        self.model_manager = MODEL_MANAGER
+        self.persona_name = NAME
 
         # Load Model
-        self.model, self.tokenizer = FastLanguageModel.from_pretrained(
-            model_name = MODEL_NAME, # YOUR MODEL YOU USED FOR TRAINING
-            max_seq_length = 2048,
-            load_in_4bit = True,
-        )
+        if self.model_manager is None:
+            self.model, self.tokenizer = FastLanguageModel.from_pretrained(
+                model_name = MODEL_NAME, # YOUR MODEL YOU USED FOR TRAINING
+                max_seq_length = 2048,
+                load_in_4bit = True,
+            )
+            FastLanguageModel.for_inference(self.model)
+        else:
+            self.model = self.model_manager.model
+            self.tokenizer = self.model_manager.tokenizer
 
         self.default_temperature = TEMPERATURE
         self.default_top_p = TOP_P
         self.default_top_k = TOP_K
         self.default_self_reference = SELF_REFERENCE
+        self._conversation_tasks = {}
 
         # Start Application
         self.app = Application.builder().token(self.TOKEN).build()
         self.TELEGRAM_BOT = self.app.bot
+        self._register_private_handlers()
 
 
     ###### Helper Functions #####
@@ -97,16 +186,22 @@ class BaseBot: # Deaf - cannot hear telegram messages but can send
             enable_thinking = True
         )
 
-        output_tokens = self.model.generate(
-            **self.tokenizer(tokenized_prompt, return_tensors = "pt").to("cuda"),
+        model_inputs = self.tokenizer(tokenized_prompt, return_tensors = "pt").to("cuda")
+        generation_args = dict(
+            **model_inputs,
             max_new_tokens = 256, # Increase for longer outputs!
             do_sample = True, # Enable sampling
             temperature = context.chat_data.get("temperature", self.default_temperature),
             top_p = context.chat_data.get("top_p", self.default_top_p),
             top_k = context.chat_data.get("top_k", self.default_top_k)
         )
+        if self.model_manager is None:
+            output_tokens = self.model.generate(**generation_args)
+        else:
+            output_tokens = self.model_manager.generate(self.persona_name, **generation_args)
 
-        generated_text = self.tokenizer.decode(output_tokens[0], skip_special_tokens=True, skip_prompt=True).strip()
+        new_tokens = output_tokens[0, model_inputs["input_ids"].shape[1]:]
+        generated_text = self.tokenizer.decode(new_tokens, skip_special_tokens=True).strip()
 
         return generated_text
 
@@ -181,21 +276,126 @@ class BaseBot: # Deaf - cannot hear telegram messages but can send
             chat_data["top_k"] = self.default_top_k
         if "self_reference" not in chat_data:
             chat_data["self_reference"] = self.default_self_reference
+        if "conversation_enabled" not in chat_data:
+            chat_data["conversation_enabled"] = False
+
+    async def clear(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        self.initialise_chat_data(context.chat_data)
+        context.chat_data["messages"] = []
+        await update.message.reply_text("Cleared recent messages")
+
+    async def recent(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        self.initialise_chat_data(context.chat_data)
+        recent_messages = self.format_recent_messages(
+            context.chat_data["messages"],
+            identify_bots=True,
+        )
+        await update.message.reply_text(f"Recent messages:\n{recent_messages}")
 
     async def error(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         print(f'Update {update} caused error {context.error}')
+
+    async def generate_private(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Generate a short burst of replies using this bot's persona."""
+        self.initialise_chat_data(context.chat_data)
+        await self._generate_private_burst(update.effective_chat, context)
+
+    async def _generate_private_burst(self, chat, context):
+        """Generate and send 2-5 private messages without blocking Telegram updates."""
+        iterations = random.randint(2, 5)
+
+        for _ in range(iterations):
+            formatted_text = self.format_recent_messages(context.chat_data["messages"])
+            generated_text = await asyncio.to_thread(
+                self.qwen_response,
+                formatted_text,
+                context,
+            )
+            generated_text = generated_text.split("assistant\n")[-1]
+
+            if context.chat_data.get("self_reference"):
+                bot_message = Message(
+                    message_id=0,
+                    date=datetime.now(),
+                    chat=chat,
+                    from_user=self.user,
+                    text=generated_text,
+                )
+                context.chat_data["messages"].append((datetime.now(), bot_message))
+                context.chat_data["messages"][:] = context.chat_data["messages"][-10:]
+
+            await self.TELEGRAM_BOT.send_message(chat_id=chat.id, text=generated_text)
+
+    async def conversation_private(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Toggle automatic private-chat bursts after ordinary user messages."""
+        self.initialise_chat_data(context.chat_data)
+        chat_id = update.effective_chat.id
+        enabled = not context.chat_data.get("conversation_enabled", False)
+        context.chat_data["conversation_enabled"] = enabled
+
+        if not enabled:
+            task = self._conversation_tasks.pop(chat_id, None)
+            if task and not task.done():
+                task.cancel()
+
+        state = "enabled" if enabled else "disabled"
+        await update.message.reply_text(f"Conversation mode {state}.")
+
+    async def handle_private_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Retain recent private messages as context for this individual bot."""
+        self.initialise_chat_data(context.chat_data)
+        now = datetime.now()
+        context.chat_data["messages"].append((now, update.message))
+        cutoff = now - timedelta(minutes=5)
+        context.chat_data["messages"][:] = [
+            message for message in context.chat_data["messages"]
+            if message[0] >= cutoff
+        ][-10:]
+
+        if context.chat_data.get("conversation_enabled"):
+            chat_id = update.effective_chat.id
+            current_task = self._conversation_tasks.get(chat_id)
+            if current_task is None or current_task.done():
+                task = asyncio.create_task(
+                    self._generate_private_burst(update.effective_chat, context)
+                )
+                self._conversation_tasks[chat_id] = task
+                task.add_done_callback(
+                    lambda completed, cid=chat_id: self._conversation_tasks.pop(cid, None)
+                    if self._conversation_tasks.get(cid) is completed else None
+                )
+
+    def _register_private_handlers(self):
+        private = filters.ChatType.PRIVATE
+        self.app.add_handler(CommandHandler('generate', self.generate_private, filters=private))
+        self.app.add_handler(CommandHandler('config', self.config, filters=private))
+        self.app.add_handler(CommandHandler('clear', self.clear, filters=private))
+        self.app.add_handler(CommandHandler('recent', self.recent, filters=private))
+        self.app.add_handler(CommandHandler('conversation', self.conversation_private, filters=private))
+        self.app.add_handler(MessageHandler(private & filters.TEXT, self.handle_private_message))
+        self.app.add_error_handler(self.error)
 
 
 # Takes on the form of one of the bots, which also controls the other bots
 # a MasterBot with no children is just a StandaloneBot
 class MasterBot(BaseBot):
-    def __init__(self, TOKEN, BOT_USERNAME, MODEL_NAME, NAME, PERSONALITY, BOTS, LOG_FILE_PATH):
+    def __init__(self, TOKEN, BOT_USERNAME, MODEL_NAME, NAME, PERSONALITY, BOTS, LOG_FILE_PATH, MODEL_MANAGER=None):
         print(f"LoG_FILE_PATH = {LOG_FILE_PATH}")
-        super().__init__(TOKEN, BOT_USERNAME, MODEL_NAME, NAME, PERSONALITY)
+        super().__init__(TOKEN, BOT_USERNAME, MODEL_NAME, NAME, PERSONALITY, MODEL_MANAGER)
         self.BOTS = BOTS if BOTS is not None else [] # Array of BaseBot objects
         self.BOTS.append(self)
         self._register_handlers()
         self.log_file_path = LOG_FILE_PATH
+
+    async def _set_master_commands(self):
+        """Publish the master's command menu to Telegram."""
+        await self.TELEGRAM_BOT.set_my_commands([
+            BotCommand("generate", "Generate a burst of persona replies"),
+            BotCommand("conversation", "Toggle continuous conversation mode"),
+            BotCommand("clear", "Clear recent conversation context"),
+            BotCommand("recent", "Show recent conversation context"),
+            BotCommand("config", "Show or change generation settings"),
+        ])
 
 
     async def generate (self, update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -210,7 +410,12 @@ class MasterBot(BaseBot):
                 messages = context.chat_data.get("messages", [])
                 formatted_text = bot.format_recent_messages(messages)
                 print("RECENT MESSAGES:\n", formatted_text)
-                generated_text = bot.qwen_response(formatted_text, context).split("assistant\n")[-1]
+                generated_text = await asyncio.to_thread(
+                    bot.qwen_response,
+                    formatted_text,
+                    context,
+                )
+                generated_text = generated_text.split("assistant\n")[-1]
                 print("GENERATED MESSAGE:\n", generated_text)
                 message = Message(
                     message_id=0,
@@ -225,6 +430,72 @@ class MasterBot(BaseBot):
                     context.chat_data["messages"].append((datetime.now(), message))
                 
                 await bot.send_message(update, context, generated_text)
+
+    async def conversation_group(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Toggle a paced, self-sustaining conversation among configured bots."""
+        self.initialise_chat_data(context.chat_data)
+        chat_id = update.effective_chat.id
+        enabled = not context.chat_data.get("conversation_enabled", False)
+        context.chat_data["conversation_enabled"] = enabled
+        state = "enabled" if enabled else "disabled"
+
+        # Always acknowledge from the master before starting or cancelling work.
+        await self.TELEGRAM_BOT.send_message(
+            chat_id=chat_id,
+            text=f"Conversation mode {state}.",
+        )
+
+        if enabled:
+            task = asyncio.create_task(
+                self._group_conversation_loop(update.effective_chat, context)
+            )
+            self._conversation_tasks[chat_id] = task
+            task.add_done_callback(
+                lambda completed, cid=chat_id: self._conversation_tasks.pop(cid, None)
+                if self._conversation_tasks.get(cid) is completed else None
+            )
+        else:
+            task = self._conversation_tasks.pop(chat_id, None)
+            if task and not task.done():
+                task.cancel()
+
+    async def _group_conversation_loop(self, chat, context):
+        """Generate paced bursts until conversation mode is toggled off."""
+        try:
+            while context.chat_data.get("conversation_enabled", False):
+                for _ in range(random.randint(2, 5)):
+                    if not context.chat_data.get("conversation_enabled", False):
+                        return
+
+                    bot = random.choice(self.BOTS)
+                    formatted_text = bot.format_recent_messages(
+                        context.chat_data["messages"]
+                    )
+                    generated_text = await asyncio.to_thread(
+                        bot.qwen_response,
+                        formatted_text,
+                        context,
+                    )
+                    generated_text = generated_text.split("assistant\n")[-1]
+
+                    message = Message(
+                        message_id=0,
+                        date=datetime.now(),
+                        chat=chat,
+                        from_user=bot.user,
+                        text=generated_text,
+                    )
+                    context.chat_data["messages"].append((datetime.now(), message))
+                    context.chat_data["messages"][:] = context.chat_data["messages"][-10:]
+                    await bot.TELEGRAM_BOT.send_message(
+                        chat_id=chat.id,
+                        text=generated_text,
+                    )
+                    await asyncio.sleep(random.uniform(1.0, 3.0))
+
+                await asyncio.sleep(random.uniform(8.0, 15.0))
+        except asyncio.CancelledError:
+            raise
 
 
     async def handle_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -252,15 +523,6 @@ class MasterBot(BaseBot):
 
         print(f'User ({update.message.from_user.first_name}) in ({message_type}): "{text}"')
 
-    async def clear (self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        context.chat_data["messages"] = []
-        await update.message.reply_text(f"Cleared recent messages")
-        return
-
-    async def recent (self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        await update.message.reply_text(f"Recent messages:\n" + self.format_recent_messages(context.chat_data.get("messages", []), identify_bots=True))
-        return
-
     def _log_message(self, message: Message):
         """Logs a single message to a file in a readable format."""
         
@@ -283,14 +545,41 @@ class MasterBot(BaseBot):
             print(f"Error writing to log file: {e}")
 
     def _register_handlers(self):
-        self.app.add_handler(CommandHandler('generate', self.generate))
-        self.app.add_handler(CommandHandler('config', self.config))
-        self.app.add_handler(CommandHandler('clear', self.clear))
-        self.app.add_handler(CommandHandler('recent', self.recent))
-        self.app.add_handler(MessageHandler(filters.TEXT, self.handle_message))
-        self.app.add_error_handler(self.error)
+        groups = filters.ChatType.GROUPS
+        self.app.add_handler(CommandHandler('generate', self.generate, filters=groups))
+        self.app.add_handler(CommandHandler('config', self.config, filters=groups))
+        self.app.add_handler(CommandHandler('clear', self.clear, filters=groups))
+        self.app.add_handler(CommandHandler('recent', self.recent, filters=groups))
+        self.app.add_handler(CommandHandler('conversation', self.conversation_group, filters=groups))
+        self.app.add_handler(MessageHandler(groups & filters.TEXT, self.handle_message))
+
+    async def _run_all(self):
+        applications = [bot.app for bot in self.BOTS]
+        started = []
+        try:
+            for bot, application in zip(self.BOTS, applications):
+                await application.initialize()
+                if bot is self:
+                    await self._set_master_commands()
+                await application.start()
+                await application.updater.start_polling()
+                started.append(application)
+                print(f"Polling @{bot.BOT_USERNAME.lstrip('@')} as {bot.user.first_name}")
+
+            print(f'All bots active: waiting for /generate or /conversation')
+
+            await asyncio.Event().wait()
+        finally:
+            for application in reversed(started):
+                if application.updater.running:
+                    await application.updater.stop()
+                if application.running:
+                    await application.stop()
+                await application.shutdown()
     
     def run(self):
-        print(f'Starting {self.user.first_name} Bot..')
-        print('Polling..')
-        self.app.run_polling(poll_interval=1)
+        print(f'Starting {len(self.BOTS)} bot polling loop(s)..')
+        try:
+            asyncio.run(self._run_all())
+        except KeyboardInterrupt:
+            print('Bots stopped.')
